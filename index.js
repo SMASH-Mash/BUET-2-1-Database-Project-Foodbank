@@ -4,23 +4,105 @@ const router = require('express-promise-router')();
 const bcrypt = require('bcrypt');
 const bodyParser = require('body-parser');
 const oracledb = require('oracledb');
+const session = require('express-session');
+const crypto = require('crypto');
 
 const app = express();
 
-const PORT = 3000;
+const PORT = process.env.PORT || 3000;
 
 app.use(express.static('public'));
 app.use(express.urlencoded({extended:true }));
 app.use(morgan('dev'));
 app.use(bodyParser.json());
+app.use(session({
+  secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
+  resave: false,
+  saveUninitialized: false,
+  cookie: {
+    httpOnly: true,
+    sameSite: 'strict',
+    secure: process.env.NODE_ENV === 'production'
+  }
+}));
 app.use(router);
 
 
 const dbConfig = {
-  user: 'HR',
-  password: 'hr',
-  connectString: '0.0.0.0:1521/ORCL ', 
+  user: process.env.ORACLE_USER,
+  password: process.env.ORACLE_PASSWORD,
+  connectString: process.env.ORACLE_CONNECTION_STRING,
 };
+
+function requireRole(role) {
+  return (req, res, next) => {
+    if (!req.session || req.session.role !== role) {
+      return res.status(403).render('noaccess');
+    }
+    next();
+  };
+}
+
+function requireOwnedParam(role, paramName) {
+  return (req, res, next) => {
+    if (!req.session || req.session.role !== role ||
+        String(req.session.userId) !== String(req.params[paramName])) {
+      return res.status(403).render('noaccess');
+    }
+    next();
+  };
+}
+
+function requireOwnedBody(role, fieldName) {
+  return (req, res, next) => {
+    if (!req.session || req.session.role !== role ||
+        String(req.session.userId) !== String(req.body[fieldName])) {
+      return res.status(403).json({ success: false, message: 'Forbidden' });
+    }
+    next();
+  };
+}
+
+function requireSameOrigin(req, res, next) {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method)) return next();
+
+  const origin = req.get('origin');
+  const referer = req.get('referer');
+  const source = origin || referer;
+  if (!source) return res.status(403).json({ success: false, message: 'Forbidden origin' });
+
+  try {
+    const sourceUrl = new URL(source);
+    const host = req.get('host');
+    if (sourceUrl.host !== host) {
+      return res.status(403).json({ success: false, message: 'Forbidden origin' });
+    }
+  } catch {
+    return res.status(403).json({ success: false, message: 'Forbidden origin' });
+  }
+  next();
+}
+
+app.use(requireSameOrigin);
+
+async function verifyPassword(password, storedHash) {
+  if (typeof storedHash !== 'string') return false;
+  if (storedHash.startsWith('$2')) return bcrypt.compare(password, storedHash);
+  if (password.length !== storedHash.length) return false;
+  return crypto.timingSafeEqual(
+    Buffer.from(password),
+    Buffer.from(storedHash)
+  );
+}
+
+async function migrateLegacyPassword(connection, tableName, idColumn, userId, password) {
+  const passwordHash = await bcrypt.hash(password, 12);
+  await connection.execute(
+    `UPDATE ${tableName} SET PASSWORD=:password WHERE ${idColumn}=:userId`,
+    { password: passwordHash, userId },
+    { autoCommit: true }
+  );
+}
 
 app.set('view engine','ejs');
 app.set('views','public');
@@ -33,6 +115,10 @@ app.get('/',(req,res)=>{
 app.get('/noaccess',(req,res)=>{
   console.log('ok1');
   res.render('noaccess');
+});
+
+app.post('/logout', (req, res) => {
+  req.session.destroy(() => res.redirect('/'));
 });
 
 app.get('/ind',(req,res)=>{
@@ -49,12 +135,12 @@ app.get('/reslogin',(req,res)=>{
 
 app.post("/ind", async(req, res) => {
   let { name, email, password, address, phone } = req.body;
-  console.log("Received user data:", { name, email, password, address, phone });
+  console.log("Received customer signup:", { name, email, address, phone });
   
 
   try {
     const connection = await oracledb.getConnection(dbConfig);
-   
+    const passwordHash = await bcrypt.hash(password, 12);
  
     const query = `
   
@@ -63,7 +149,7 @@ app.post("/ind", async(req, res) => {
     VALUES (:name, :email, :password, :address, :phone)
     `;
   
-  const binds = { name, email, password, address, phone };
+  const binds = { name, email, password: passwordHash, address, phone };
 
    
  const result = await connection.execute(query, binds, { autoCommit: true });
@@ -83,13 +169,12 @@ app.post("/ind", async(req, res) => {
 
 app.post("/restsignup", async(req, res) => {
   let { name, email, password, address } = req.body;
-  // Handle the user data as needed (e.g., save to a database)
-  console.log("Received Restaurant data:", { name, email, password, address});
+  console.log("Received restaurant signup:", { name, email, address });
   
 
   try {
     const connection = await oracledb.getConnection(dbConfig);
-   
+    const passwordHash = await bcrypt.hash(password, 12);
  
     const query = `
     INSERT INTO Restaurant ( name, email, password, address)
@@ -97,13 +182,12 @@ app.post("/restsignup", async(req, res) => {
     VALUES (:name, :email, :password, :address)
     `;
   
-  const binds = { name, email, password, address};
+  const binds = { name, email, password: passwordHash, address};
 
    
  const result = await connection.execute(query, binds, { autoCommit: true });
-    const query2=`select restaurant_id from restaurant where
-      email=:email and password=:password`;
-      const result2 = await connection.execute(query2, {email,password}, { autoCommit: true });
+    const query2=`select restaurant_id from restaurant where email=:email`;
+      const result2 = await connection.execute(query2, {email}, { autoCommit: true });
     connection.close();
     console.log(result2.rows[0][0]);
     return res.json({ success: true,rid:result2.rows[0][0] });
@@ -118,12 +202,12 @@ app.post("/restsignup", async(req, res) => {
   return res.json({ success: true });
 });
 
-app.get('/addprimarydetails/:id',(req,res)=>{
+app.get('/addprimarydetails/:id', requireRole('restaurant'), requireOwnedParam('restaurant','id'), (req,res)=>{
   const restaurantId=req.params.id;
   res.render('addprimarydetails',{restaurantId});
 })
 
-app.post('/initialrestdetails', async (req, res) => { 
+app.post('/initialrestdetails', requireRole('restaurant'), requireOwnedBody('restaurant','resid'), async (req, res) => { 
   const { category, foodName, price,resid } = req.body;
 
   try {
@@ -160,9 +244,7 @@ app.get('/riderLogin',(req,res)=>{
 
 app.post("/cuslogin", async(req, res) => {
   let { email, password } = req.body;
-  
-  // Handle the user data as needed (e.g., save to a database)
-  console.log("Received Customer data:", { email, password});
+  console.log("Received customer login attempt:", { email });
 
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -170,24 +252,26 @@ app.post("/cuslogin", async(req, res) => {
  
     const query = `
     SELECT CUSTOMER_ID,PASSWORD FROM CUSTOMER
-    WHERE EMAIL=:email AND PASSWORD =: password
+    WHERE EMAIL=:email
     `;
   
-  const binds = {  email,password};
+  const binds = { email };
 
    
  const result = await connection.execute(query, binds, { autoCommit: true });
  const rows = result.rows;
-  await connection.close();
 
-    if(rows.length==0)
+    if(rows.length==0 || !(await verifyPassword(password, rows[0][1])))
     {
-      console.log('ok');
       return res.json({ success: false });
-      
     }
-    else 
-    res.json({success:true,Id:rows[0][0]});
+    if (!rows[0][1].startsWith('$2')) {
+      await migrateLegacyPassword(connection, 'CUSTOMER', 'CUSTOMER_ID', rows[0][0], password);
+    }
+    await connection.close();
+    req.session.role = 'customer';
+    req.session.userId = rows[0][0];
+    return res.json({success:true,Id:rows[0][0]});
   }
   catch (error) {
     console.error('Error:', error);
@@ -198,10 +282,11 @@ app.post("/cuslogin", async(req, res) => {
 
 app.post("/riderSignUp", async(req, res) => {
     const { name, email, password,  phone } = req.body; 
-    console.log("Received rider data:", { name, email, password,  phone });
+    console.log("Received rider signup:", { name, email, phone });
 
     try {
         const connection = await oracledb.getConnection(dbConfig);
+        const passwordHash = await bcrypt.hash(password, 12);
 
 
         const query = `
@@ -211,7 +296,7 @@ app.post("/riderSignUp", async(req, res) => {
     VALUES (:name, :email, :password, :phone)
     `;
 
-        const binds = { name, email, password, phone };
+        const binds = { name, email, password: passwordHash, phone };
 
 
         const result = await connection.execute(query, binds, { autoCommit: true });
@@ -232,8 +317,7 @@ app.post("/riderSignUp", async(req, res) => {
 
 app.post("/reslogin", async(req, res) => {
   let{ email, password } = req.body;
-  // Handle the user data as needed (e.g., save to a database)
-  console.log("Received Restaurant data:", { email, password});
+  console.log("Received restaurant login attempt:", { email });
 
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -241,22 +325,25 @@ app.post("/reslogin", async(req, res) => {
  
     const query = `
     SELECT RESTAURANT_ID,PASSWORD FROM RESTAURANT
-    WHERE EMAIL=:email AND PASSWORD =: password
+    WHERE EMAIL=:email
     `;
   
-  const binds = {  email,password};
+  const binds = { email };
 
    
  const result = await connection.execute(query, binds, { autoCommit: true });
  const rows = result.rows;
- if(rows.length==0)
+ if(rows.length==0 || !(await verifyPassword(password, rows[0][1])))
     {
-      console.log('ok');
       return res.json({ success: false });
-      
     }
-    else 
-     res.json({success:true,Id:rows[0][0]}); 
+    if (!rows[0][1].startsWith('$2')) {
+      await migrateLegacyPassword(connection, 'RESTAURANT', 'RESTAURANT_ID', rows[0][0], password);
+    }
+    await connection.close();
+    req.session.role = 'restaurant';
+    req.session.userId = rows[0][0];
+    return res.json({success:true,Id:rows[0][0]}); 
   
       
   }
@@ -270,32 +357,33 @@ app.post("/reslogin", async(req, res) => {
 
 app.post("/riderLogin", async(req, res) => {
     const { email, password } = req.body; 
-    console.log("Received Rider data:", { email, password});
+    console.log("Received rider login attempt:", { email });
 
     try {
         const connection = await oracledb.getConnection(dbConfig);
 
 
         const query = `
-    SELECT RIDER_ID FROM RIDER
-    WHERE EMAIL=:email AND PASSWORD=:password
+    SELECT RIDER_ID,PASSWORD FROM RIDER
+    WHERE EMAIL=:email
     `;
 
-        const binds = {  email, password};
+        const binds = { email };
 
 
         const result = await connection.execute(query, binds, { autoCommit: true });
         const rows = result.rows;
 
-
-        await connection.close();
-
-        if(rows.length==0)
+        if(rows.length==0 || !(await verifyPassword(password, rows[0][1])))
         {
-            console.log('ok');
             return res.render('noaccess.ejs');
-
         }
+        if (!rows[0][1].startsWith('$2')) {
+          await migrateLegacyPassword(connection, 'RIDER', 'RIDER_ID', rows[0][0], password);
+        }
+        await connection.close();
+        req.session.role = 'rider';
+        req.session.userId = rows[0][0];
         const path='/rid/'+rows[0][0];
         res.redirect(path);
 
@@ -309,12 +397,12 @@ app.post("/riderLogin", async(req, res) => {
 });
 
 
-app.get('/res/:id/addmenu',async(req,res)=>{
+app.get('/res/:id/addmenu', requireOwnedParam('restaurant','id'), async(req,res)=>{
   const restaurantId=req.params.id;
   res.render('addmenu',{ id: restaurantId });
 });
 
-app.post("/res/:id/addmenu", async(req, res) => {
+app.post("/res/:id/addmenu", requireOwnedParam('restaurant','id'), async(req, res) => {
   const restaurantId=req.params.id;
   const { category} = req.body; 
   console.log("Received Menu data:", {category});
@@ -345,7 +433,7 @@ app.post("/res/:id/addmenu", async(req, res) => {
   } 
 });
 
-app.get('/cusview/:id',async(req, res) => {
+app.get('/cusview/:id', requireOwnedParam('customer','id'), async(req, res) => {
   const custId=req.params.id;
 
   try {
@@ -383,7 +471,7 @@ app.get('/cusview/:id',async(req, res) => {
   // Send a response back to the client
 });
 
-app.get('/cus/:custId/viewres/:restId',async(req, res) => {
+app.get('/cus/:custId/viewres/:restId', requireOwnedParam('customer','custId'), async(req, res) => {
   const custId=req.params.custId;
   const restId=req.params.restId;
 
@@ -425,7 +513,7 @@ const result2 = await connection.execute(query2, binds, { autoCommit: true });
   }
   // Send a response back to the client
 });
-app.get('/cus/:custId/viewmenu/:menuId',async(req, res) => {
+app.get('/cus/:custId/viewmenu/:menuId', requireOwnedParam('customer','custId'), async(req, res) => {
   const custId=req.params.custId;
   const menuId=req.params.menuId; 
   try {
@@ -460,14 +548,14 @@ res.render('cusviewmenu',{ FOODS:FOODS, custId: custId,menuId:menuId });
   // Send a response back to the client
 });
 
-app.get('/updatefooddetails/:id/:menu',async(req, res) => {
+app.get('/updatefooddetails/:id/:menu', requireRole('restaurant'), async(req, res) => {
   const foodId=req.params.id;
   const menu=req.params.menu;
  res.render('updatefood',{ menuId: menu, id: foodId });
 
 });
 
-app.post('/update_food', async (req, res) => {
+app.post('/update_food', requireRole('restaurant'), async (req, res) => {
   try { 
     const { food_name, price, menuId, food_id } = req.body;
  
@@ -493,7 +581,7 @@ app.post('/update_food', async (req, res) => {
   }
 });
 
-app.get('/res/:id',async(req,res)=>{
+app.get('/res/:id', requireOwnedParam('restaurant','id'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -523,7 +611,7 @@ res.render('resview',{ menus: menus, id: id });
   }
 });
 
-app.get('/rid/:id',async(req,res)=>{
+app.get('/rid/:id', requireOwnedParam('rider','id'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -593,7 +681,7 @@ res.render('menu',{ FOODS:FOODS, menuId: id });
     res.status(500).json({ message: 'Internal server error' });
   }
 });
-app.delete('/menu/:id',async(req,res)=>{
+app.delete('/menu/:id', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -619,7 +707,7 @@ app.delete('/menu/:id',async(req,res)=>{
 
 });
 
-app.delete('/delmenu/:id',async(req,res)=>{
+app.delete('/delmenu/:id', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -650,13 +738,13 @@ app.delete('/delmenu/:id',async(req,res)=>{
   }
 });
 
-app.get('/addfood/:id',(req,res)=>{
+app.get('/addfood/:id', requireRole('restaurant'), (req,res)=>{
   const id=req.params.id;
   
 res.render('addfood',{ id: id });
 });
 
-app.get('/writeReview/:custId/:resId',async(req,res)=>{
+app.get('/writeReview/:custId/:resId', requireOwnedParam('customer','custId'), async(req,res)=>{
   const custId=req.params.custId;
   const resId=req.params.resId;
   try {
@@ -688,14 +776,14 @@ app.get('/writeReview/:custId/:resId',async(req,res)=>{
   }
 });
 
-app.get('/validwriteReview/:custId/:resId',async(req,res)=>{
+app.get('/validwriteReview/:custId/:resId', requireOwnedParam('customer','custId'), async(req,res)=>{
   const custId=req.params.custId;
   const resId=req.params.resId;
   
 res.render('writeReview',{ custId: custId,resId:resId });
 });
 
-app.post('/reviews', async(req, res) => {
+app.post('/reviews', requireOwnedBody('customer','customer_id'), async(req, res) => {
   const { customer_id, restaurant_id, rating, review } = req.body;
  
   console.log('Received review:', {
@@ -734,7 +822,7 @@ app.post('/reviews', async(req, res) => {
  
 });
 
-app.post('/deletegift', async(req, res) => {
+app.post('/deletegift', requireRole('restaurant'), async(req, res) => {
   const { foodId } = req.body;
  let offerid=foodId;
   try {
@@ -765,7 +853,7 @@ app.post('/deletegift', async(req, res) => {
 });
 
 
-app.post("/addfood/:id", async(req, res) => { 
+app.post("/addfood/:id", requireRole('restaurant'), async(req, res) => { 
   const { id,name,price} = req.body; 
   console.log("Received Menu data:", {id,name,price});
 
@@ -796,7 +884,7 @@ app.post("/addfood/:id", async(req, res) => {
   // Send a response back to the client
 });
 
-app.get('/addoffers/:id',async(req,res)=>{
+app.get('/addoffers/:id', requireOwnedParam('restaurant','id'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -830,7 +918,7 @@ res.render('addoffers',{ FOODS:FOODS });
   }
 });
 
-app.get('/viewOffer/:id',async(req,res)=>{
+app.get('/viewOffer/:id', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -869,7 +957,7 @@ app.get('/viewOffer/:id',async(req,res)=>{
   }
 });
 
-app.get('/addoffertofood/:id',async(req,res)=>{
+app.get('/addoffertofood/:id', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id;
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -907,7 +995,7 @@ res.render('addofferstofood',{ FOODS:FOODS ,mainfood:id});
   }
 });
 
-app.post('/applyDiscount/:id',async(req,res)=>{
+app.post('/applyDiscount/:id', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id;
   const discountPercentage = req.body.discount;
   const offerName = req.body.offerName;
@@ -949,7 +1037,7 @@ app.post('/applyDiscount/:id',async(req,res)=>{
   }
 });
 
-app.post('/addoffer/:id/tofood/:mainfood',async(req,res)=>{
+app.post('/addoffer/:id/tofood/:mainfood', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id;
   const mainfood=req.params.mainfood; 
 
@@ -991,7 +1079,7 @@ app.post('/addoffer/:id/tofood/:mainfood',async(req,res)=>{
   }
 });
 
-app.post('/addtocart',async(req,res)=>{
+app.post('/addtocart', requireOwnedBody('customer','custid'), async(req,res)=>{
   const foodId=req.body.foodId;
   const custid=req.body.custid; 
   const menuId=req.body.menuId; 
@@ -1021,7 +1109,7 @@ app.post('/addtocart',async(req,res)=>{
   }
 });
 
-app.post('/placeorder',async(req,res)=>{ 
+app.post('/placeorder', requireOwnedBody('customer','custId'), async(req,res)=>{ 
   const custid=req.body.custId; 
 
   try {
@@ -1047,7 +1135,7 @@ app.post('/placeorder',async(req,res)=>{
   }
 });
 
-app.get('/rid/:Id/viewpickedorder',async(req,res)=>{
+app.get('/rid/:Id/viewpickedorder', requireOwnedParam('rider','Id'), async(req,res)=>{
   const id=req.params.Id; 
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -1083,7 +1171,7 @@ catch (error) {
 }
 })
 
-app.post('/pickorder',async(req,res)=>{ 
+app.post('/pickorder', requireOwnedBody('rider','Id'), async(req,res)=>{ 
   const orderId=req.body.orderId; 
   const RiderId=req.body.Id; 
 
@@ -1116,7 +1204,7 @@ app.post('/pickorder',async(req,res)=>{
   }
 });
 
-app.get('/rid/:Id/viewsorder/:orderId',async(req,res)=>{
+app.get('/rid/:Id/viewsorder/:orderId', requireOwnedParam('rider','Id'), async(req,res)=>{
   const id=req.params.Id; 
   const orderId=req.params.orderId; 
   try {
@@ -1150,7 +1238,7 @@ catch (error) {
 }
 })
 
-app.post('/deliverorder',async(req,res)=>{ 
+app.post('/deliverorder', requireOwnedBody('rider','Id'), async(req,res)=>{ 
   const orderId=req.body.orderId; 
   const RiderId=req.body.Id; 
 
@@ -1177,7 +1265,7 @@ app.post('/deliverorder',async(req,res)=>{
 });
 
 
-app.post('/prepareOrder',async(req,res)=>{ 
+app.post('/prepareOrder', requireRole('restaurant'), requireOwnedBody('restaurant','resid'), async(req,res)=>{ 
   const orderID=req.body.orderID;
   const resid=req.body.resid; 
 
@@ -1205,7 +1293,7 @@ app.post('/prepareOrder',async(req,res)=>{
   }
 });
 
-app.get('/viewcart/:id',async(req,res)=>{
+app.get('/viewcart/:id', requireOwnedParam('customer','id'), async(req,res)=>{
   const id=req.params.id;
   const name='Food';
   const amount=1;
@@ -1257,7 +1345,7 @@ app.get('/viewcart/:id',async(req,res)=>{
   }
 });
 
-app.get('/reviews/:id',async(req,res)=>{
+app.get('/reviews/:id', requireRole('restaurant'), async(req,res)=>{
   const id=req.params.id; 
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -1286,7 +1374,7 @@ app.get('/reviews/:id',async(req,res)=>{
   }
 });
 
-app.get('/trackOrders/:id',async(req,res)=>{
+app.get('/trackOrders/:id', requireOwnedParam('customer','id'), async(req,res)=>{
   const id=req.params.id; 
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -1317,7 +1405,7 @@ app.get('/trackOrders/:id',async(req,res)=>{
   }
 });
 
-app.get('/vieworders/:id',async(req,res)=>{
+app.get('/vieworders/:id', requireOwnedParam('restaurant','id'), async(req,res)=>{
   const id=req.params.id; 
   try {
     const connection = await oracledb.getConnection(dbConfig);
@@ -1353,24 +1441,29 @@ app.get('/vieworders/:id',async(req,res)=>{
   }
 });
 
-const adminCredentials = {
-  username: 'admin',
-  password: 'pass'
-};
 app.get('/login', (req, res) => {
   res.render('adlogin');
 });
 app.post('/login', (req, res) => {
   const { username, password } = req.body;
+  const expectedUsername = process.env.ADMIN_USERNAME;
+  const expectedPassword = process.env.ADMIN_PASSWORD;
+  const usernameMatches = typeof expectedUsername === 'string' &&
+    username.length === expectedUsername.length &&
+    crypto.timingSafeEqual(Buffer.from(username), Buffer.from(expectedUsername));
+  const passwordMatches = typeof expectedPassword === 'string' &&
+    password.length === expectedPassword.length &&
+    crypto.timingSafeEqual(Buffer.from(password), Buffer.from(expectedPassword));
 
-  if (username === adminCredentials.username && password === adminCredentials.password) { 
-    res.redirect('/logs');
-  } else { 
-    res.redirect('/login');
+  if (usernameMatches && passwordMatches) {
+    req.session.role = 'admin';
+    req.session.userId = 'admin';
+    return res.redirect('/logs');
   }
+  res.redirect('/login');
 });
 
-app.get('/logs', async(req, res) => {
+app.get('/logs', requireRole('admin'), async(req, res) => {
   try {
     const connection = await oracledb.getConnection(dbConfig);
    
